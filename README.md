@@ -2,7 +2,9 @@
 
 DiskAudit is a read-only disk usage viewer for macOS. It measures three fixed scopes in your home directory and writes private JSON and NDJSON reports for local analysis. Compare scans in SwiftUI or query their history with DuckDB.
 
-**Opening the app starts a scan.** You can cancel at any time. DiskAudit reads metadata for scanned files, keeps their contents closed and provides no delete or shell commands. It writes reports and reads its own prior reports for comparisons.
+**Opening the app queues App data, Library and Caches.** While one scan runs, you can browse saved results, queue another scan, use **Run next** to change the order or remove a pending scan. **Cancel current** skips to the next scan. **Cancel all** stops the queue. Both keep completed reports.
+
+DiskAudit reads metadata for scanned files, keeps their contents closed and provides no delete or shell commands. It writes reports and reads its own prior reports for comparisons.
 
 ## Build and run
 

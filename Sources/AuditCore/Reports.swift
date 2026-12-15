@@ -9,9 +9,11 @@ public struct ResultFile: Sendable {
 }
 
 final class Storage {
+    enum Access { case scan, history }
     let home: Int32
     private let directory: Int32
     private let folder: URL
+    private let access: Access
     static let historyLimit = 32 * 1024 * 1024
 
     static func accountHome() throws -> String {
@@ -26,7 +28,8 @@ final class Storage {
         }
     }
 
-    init(path: String, profile: Profile = .standard) throws {
+    init(path: String, profile: Profile = .standard, access: Access = .scan) throws {
+        self.access = access
         // macOS rejects combining O_NOFOLLOW_ANY with O_NOFOLLOW (EINVAL).
         let flags = O_DIRECTORY | O_CLOEXEC | O_RDONLY
         let base = open(path, flags | O_NOFOLLOW_ANY)
@@ -40,7 +43,7 @@ final class Storage {
         do {
             let components = profile.folders
             for (i, part) in components.enumerated() {
-                guard mkdirat(fd, part, 0o700) == 0 || errno == EEXIST else {
+                if access == .scan && mkdirat(fd, part, 0o700) != 0 && errno != EEXIST {
                     throw AuditError.unsafeDestination
                 }
                 let child = openat(fd, part, flags | O_NOFOLLOW)
@@ -55,7 +58,11 @@ final class Storage {
                 fd = child
                 url.appendPathComponent(part, isDirectory: true)
             }
-            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw AuditError.busy }
+            // Completed files are immutable. History readers may open them
+            // while a writer holds the lock for a different scan.
+            if access == .scan && flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                throw errno == EWOULDBLOCK ? AuditError.busy : AuditError.unsafeDestination
+            }
         } catch {
             if fd != base { close(fd) }
             close(base)
@@ -72,7 +79,7 @@ final class Storage {
     }
 
     // Never use a persisted target path or label to decide what to scan or publish.
-    func previous(_ scope: Scope) -> Report? {
+    func previous(_ scope: Scope) -> ResultFile? {
         let copy = openat(directory, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC)
         guard copy >= 0 else { return nil }
         guard let dir = fdopendir(copy) else { close(copy); return nil }
@@ -94,10 +101,22 @@ final class Storage {
               let data = try? file.read(upToCount: Self.historyLimit + 1), data.count == st.st_size else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(Report.self, from: data)
+        guard let report = try? decoder.decode(Report.self, from: data),
+              report.scope == scope, report.schema == Report.revision,
+              name.hasSuffix("-\(report.scanID.uuidString).json"),
+              report.isDisplayable else { return nil }
+        let result = ResultFile(report: report, url: folder.appendingPathComponent(name))
+        if access == .history {
+            var companion = stat()
+            guard fstatat(directory, result.analyticsURL.lastPathComponent, &companion, AT_SYMLINK_NOFOLLOW) == 0,
+                  companion.st_mode & S_IFMT == S_IFREG, companion.st_nlink == 1,
+                  companion.st_mode & 0o077 == 0, companion.st_uid == getuid() else { return nil }
+        }
+        return result
     }
 
     func publish(_ report: Report) throws -> ResultFile {
+        guard access == .scan else { throw AuditError.write }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -140,7 +159,41 @@ final class Storage {
     }
 }
 
+private extension Report {
+    // Validate persisted rows before rendering a hierarchy or adding counts.
+    // A truncated tree, cycles or extreme totals must not break the window.
+    var isDisplayable: Bool {
+        guard !rows.isEmpty, issues.count <= 128, started <= finished,
+              finished <= Date(), freeBytes ?? 0 >= 0 else { return false }
+        var seen = Set<String>()
+        var roots = Set(scope.targets.map(\.id))
+        for row in rows {
+            guard !row.id.isEmpty, row.id.utf8.count <= 1024,
+                  row.id.filter({ $0 == "/" }).count <= 16,
+                  row.change != Int64.min,
+                  [row.allocated, row.unshared, row.older7Days, row.older30Days,
+                   row.older90Days, row.older180Days].allSatisfy({ ($0 ?? 0) >= 0 }),
+                  (0...Int(Int32.max)).contains(row.counts.denied),
+                  (0...Int(Int32.max)).contains(row.counts.otherErrors) else { return false }
+            if let parent = row.parent {
+                guard seen.contains(parent), row.id.hasPrefix(parent + "/") else { return false }
+            } else if roots.remove(row.id) == nil { return false }
+            guard seen.insert(row.id).inserted else { return false }
+        }
+        return roots.isEmpty
+    }
+}
+
 public enum Audit {
+    static func recent() throws -> [ResultFile] {
+        try recent(in: Storage.accountHome(), profile: Profile.bundled())
+    }
+
+    static func recent(in home: String, profile: Profile = .standard) throws -> [ResultFile] {
+        let reader = try Storage(path: home, profile: profile, access: .history)
+        return Scope.allCases.compactMap { reader.previous($0) }
+    }
+
     public static func run(_ scope: Scope, progress: @Sendable (String) -> Void = { _ in }) throws -> ResultFile {
         try run(scope, in: Storage.accountHome(), profile: Profile.bundled(), progress: progress)
     }
@@ -150,7 +203,7 @@ public enum Audit {
                     progress: @Sendable (String) -> Void = { _ in }) throws -> ResultFile {
         let start = Date()
         let store = try Storage(path: home, profile: profile)
-        let previous = store.previous(scope)
+        let previous = store.previous(scope)?.report
         var scanner = try Scanner(home: store.home, now: start, policy: DetailPolicy(profile: profile))
         var rows = [Row]()
         for target in scope.targets {
